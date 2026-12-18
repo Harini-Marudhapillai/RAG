@@ -1,126 +1,636 @@
-import pdfplumber
+
+import requests
 import gradio as gr
+import ollama
 
-from langchain_text_splitters import CharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain_ollama import OllamaEmbeddings, ChatOllama
+from fastapi import FastAPI
+from pydantic import BaseModel
+from gradio import mount_gradio_app
 
-# Update this if your installed Ollama model tag is different.
-EMBEDDING_MODEL = "nomic-embed-text"
-LLM_MODEL = "llama3.1"
+app = FastAPI(title="Customer Support Assistant")
 
-db = None
+# =====================================================
+# 1. CUSTOMER FAQ API TOOL
+# =====================================================
 
-embeddings = OllamaEmbeddings(model=EMBEDDING_MODEL)
-llm = ChatOllama(model=LLM_MODEL, temperature=0)
-
-
-def extract_text(pdf_file):
-    """Extract text from up to the first five PDF pages."""
-    text_parts = []
-    with pdfplumber.open(pdf_file) as pdf:
-        for page in pdf.pages[:5]:
-            page_text = page.extract_text()
-            if page_text:
-                text_parts.append(page_text)
-    return "\n".join(text_parts)
+API_URL = "http://127.0.0.1:8001"
 
 
-def create_db(text):
-    global db
-
-    if not text.strip():
-        return "No readable text found in the PDF."
-
-    splitter = CharacterTextSplitter(
-        separator="\n",
-        chunk_size=500,
-        chunk_overlap=50,
-        length_function=len,
-    )
-    chunks = splitter.split_text(text)
-
-    if not chunks:
-        return "No chunks were generated from the PDF."
-
-    db = FAISS.from_texts(chunks, embeddings)
-    return f"Successfully stored {len(chunks)} chunks in FAISS."
-
-
-def process_file(file_path):
-    global db
-    db = None
-
-    if not file_path:
-        return "Please upload a PDF first."
+def search_faq(query):
+    """Search customer FAQ documents using the FastAPI API."""
 
     try:
-        extracted_text = extract_text(file_path)
-        return create_db(extracted_text)
-    except Exception as exc:
-        return f"Error processing PDF: {exc}"
 
-
-def ask_ai(question):
-    if db is None:
-        return "Please upload and process a PDF first."
-
-    if not question or not question.strip():
-        return "Please enter a question."
-
-    try:
-        retrieved_docs = db.similarity_search(question, k=3)
-        context = "\n\n".join(doc.page_content for doc in retrieved_docs)
-
-        prompt = f"""You are a helpful PDF assistant.
-Answer using only the context below.
-If the answer is not present in the context, say:
-"Not found in document."
-
-Context:
-{context}
-
-Question:
-{question}
-
-Answer:"""
-
-        response = llm.invoke(prompt)
-        return response.content
-    except Exception as exc:
-        return (
-            f"Error querying Ollama: {exc}\n\n"
-            "Check that Ollama is running and that both required models "
-            "are installed using `ollama list`."
+        response = requests.post(
+            f"{API_URL}/search-faq",
+            json={"query": query},
+            timeout=30
         )
 
+        response.raise_for_status()
 
-with gr.Blocks(title="Ollama PDF RAG Assistant") as app:
-    gr.Markdown("# PDF RAG Assistant using Ollama")
+        return response.json()
+
+    except requests.RequestException as e:
+
+        return {"error": f"FAQ API unavailable: {e}"}
+
+
+# =====================================================
+# 2. TOOL DEFINITIONS
+# =====================================================
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_faq",
+            "description": "Search uploaded FAQ documents for customer questions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"}
+                },
+                "required": ["query"]
+            }
+        }
+    }
+]
+
+
+# =====================================================
+# 3. TOOL EXECUTION
+# =====================================================
+
+def execute_tool(name, args):
+
+    if name == "search_faq":
+        return search_faq(args["query"])
+
+    return "Tool not found"
+
+
+# =====================================================
+# 4. REACT-STYLE OLLAMA AGENT
+# =====================================================
+
+def run_agent(question):
+
+    messages = [
+        {
+            "role": "system",
+            "content": """
+You are a Customer Support Assistant.
+
+You have one main tool:
+1. FAQ Search Tool.
+
+Rules:
+- Search the FAQ before answering customer questions.
+- Use the actual retrieved FAQ information.
+- Give simple and clear answers.
+- Do not invent company policies.
+- Do not provide information that is not in the FAQ.
+- If information is unavailable, say:
+  Sorry, this information is not available in our FAQ.
+- If the search tool fails, clearly mention the error.
+- Do not reveal hidden internal reasoning.
+"""
+        },
+        {
+            "role": "user",
+            "content": question
+        }
+    ]
+
+    logs = []
+
+    for step in range(5):
+
+        response = ollama.chat(
+            model="llama3.2:1b",
+            messages=messages,
+            tools=tools
+        )
+
+        message = response["message"]
+        messages.append(message)
+
+        tool_calls = message.get("tool_calls")
+
+        if not tool_calls:
+            return message["content"], logs
+
+        for call in tool_calls:
+
+            name = call["function"]["name"]
+            args = call["function"]["arguments"]
+
+            logs.append(f"Calling tool: {name}")
+            logs.append(f"Arguments: {args}")
+
+            try:
+                result = execute_tool(name, args)
+
+            except Exception as e:
+                result = {"error": str(e)}
+
+            logs.append(f"Observation: {result}")
+
+            messages.append({
+                "role": "tool",
+                "content": str(result)
+            })
+
+    return "Maximum tool steps reached.", logs
+
+
+# =====================================================
+# 5. CUSTOMER QUERY API
+# =====================================================
+
+class CustomerQuery(BaseModel):
+    question: str
+
+
+@app.get("/")
+def home():
+
+    return {
+        "message": "Customer Support Assistant is running"
+    }
+
+
+@app.post("/customer-query")
+def customer_query(data: CustomerQuery):
+
+    answer, logs = run_agent(data.question)
+
+    return {
+        "question": data.question,
+        "answer": answer,
+        "tool_logs": logs
+    }
+
+
+# =====================================================
+# 6. GRADIO INTERFACE
+# =====================================================
+
+def upload_faq(file):
+
+    if file is None:
+        return "Please upload an FAQ PDF."
+
+    try:
+
+        with open(file, "rb") as f:
+            contents = f.read()
+
+        response = requests.post(
+            f"{API_URL}/upload-faq",
+            files={
+                "file": (
+                    "customer_faq.pdf",
+                    contents,
+                    "application/pdf"
+                )
+            },
+            timeout=120
+        )
+
+        response.raise_for_status()
+
+        return str(response.json())
+
+    except Exception as e:
+
+        return f"Error: {e}"
+
+
+def ask_customer(question):
+
+    if not question.strip():
+        return "Please enter a question.", ""
+
+    try:
+
+        response = requests.post(
+            "http://127.0.0.1:8000/customer-query",
+            json={"question": question},
+            timeout=120
+        )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        return (
+            result["answer"],
+            "\n\n".join(result["tool_logs"])
+        )
+
+    except Exception as e:
+
+        return f"Error: {e}", "Check FastAPI and Ollama."
+
+
+# =====================================================
+# 7. GRADIO APPLICATION
+# =====================================================
+
+with gr.Blocks(title="Customer Support Assistant") as demo:
+
+    gr.Markdown("# Customer Support Assistant")
+
     gr.Markdown(
-        f"**Embedding:** `{EMBEDDING_MODEL}` | "
-        f"**LLM:** `{LLM_MODEL}` | **Vector store:** FAISS"
+        "AI FAQ Assistant using Ollama, ChromaDB and FastAPI"
     )
 
-    pdf = gr.File(
-        label="Upload PDF",
-        file_types=[".pdf"],
-        type="filepath",
-    )
-    process_btn = gr.Button("Process PDF", variant="primary")
-    status = gr.Textbox(label="Processing status", interactive=False)
+    with gr.Tab("Upload FAQ"):
 
-    question = gr.Textbox(
-        label="Ask a question",
-        placeholder="Ask something about the uploaded PDF...",
-    )
-    ask_btn = gr.Button("Ask AI")
-    answer = gr.Textbox(label="Answer", lines=10, interactive=False)
+        file = gr.File(
+            label="Upload FAQ PDF",
+            file_types=[".pdf"],
+            type="filepath"
+        )
 
-    process_btn.click(process_file, inputs=pdf, outputs=status)
-    ask_btn.click(ask_ai, inputs=question, outputs=answer)
-    question.submit(ask_ai, inputs=question, outputs=answer)
+        upload_button = gr.Button("Upload and Index")
+
+        upload_result = gr.Textbox(
+            label="Upload Status"
+        )
+
+        upload_button.click(
+            upload_faq,
+            inputs=file,
+            outputs=upload_result
+        )
+
+    with gr.Tab("Ask Customer Support"):
+
+        question = gr.Textbox(
+            label="Enter your question",
+            placeholder="What is the return policy?"
+        )
+
+        ask_button = gr.Button("Ask Assistant")
+
+        answer = gr.Textbox(
+            label="Customer Support Answer",
+            lines=10
+        )
+
+        tool_logs = gr.Textbox(
+            label="Tool Calls and Observations",
+            lines=15
+        )
+
+        ask_button.click(
+            ask_customer,
+            inputs=question,
+            outputs=[answer, tool_logs]
+        )
+
+    gr.Markdown("""
+### Try these questions
+
+- What is the return policy?
+- How can I track my order?
+- What payment methods are accepted?
+- How long does delivery take?
+- How can I cancel my order?
+- When will I receive my refund?
+""")
+
+
+app = mount_gradio_app(app, demo, path="/gradio")
 
 
 if __name__ == "__main__":
-    app.launch()
+
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=8000
+    )
+
+import requests
+import gradio as gr
+import ollama
+
+from fastapi import FastAPI
+from pydantic import BaseModel
+from gradio import mount_gradio_app
+
+app = FastAPI(title="Customer Support Assistant")
+
+# =====================================================
+# 1. CUSTOMER FAQ API TOOL
+# =====================================================
+
+API_URL = "http://127.0.0.1:8001"
+
+
+def search_faq(query):
+    """Search customer FAQ documents using the FastAPI API."""
+
+    try:
+
+        response = requests.post(
+            f"{API_URL}/search-faq",
+            json={"query": query},
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        return response.json()
+
+    except requests.RequestException as e:
+
+        return {"error": f"FAQ API unavailable: {e}"}
+
+
+# =====================================================
+# 2. TOOL DEFINITIONS
+# =====================================================
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_faq",
+            "description": "Search uploaded FAQ documents for customer questions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"}
+                },
+                "required": ["query"]
+            }
+        }
+    }
+]
+
+
+# =====================================================
+# 3. TOOL EXECUTION
+# =====================================================
+
+def execute_tool(name, args):
+
+    if name == "search_faq":
+        return search_faq(args["query"])
+
+    return "Tool not found"
+
+
+# =====================================================
+# 4. REACT-STYLE OLLAMA AGENT
+# =====================================================
+
+def run_agent(question):
+
+    messages = [
+        {
+            "role": "system",
+            "content": """
+You are a Customer Support Assistant.
+
+You have one main tool:
+1. FAQ Search Tool.
+
+Rules:
+- Search the FAQ before answering customer questions.
+- Use the actual retrieved FAQ information.
+- Give simple and clear answers.
+- Do not invent company policies.
+- Do not provide information that is not in the FAQ.
+- If information is unavailable, say:
+  Sorry, this information is not available in our FAQ.
+- If the search tool fails, clearly mention the error.
+- Do not reveal hidden internal reasoning.
+"""
+        },
+        {
+            "role": "user",
+            "content": question
+        }
+    ]
+
+    logs = []
+
+    for step in range(5):
+
+        response = ollama.chat(
+            model="llama3.2:1b",
+            messages=messages,
+            tools=tools
+        )
+
+        message = response["message"]
+        messages.append(message)
+
+        tool_calls = message.get("tool_calls")
+
+        if not tool_calls:
+            return message["content"], logs
+
+        for call in tool_calls:
+
+            name = call["function"]["name"]
+            args = call["function"]["arguments"]
+
+            logs.append(f"Calling tool: {name}")
+            logs.append(f"Arguments: {args}")
+
+            try:
+                result = execute_tool(name, args)
+
+            except Exception as e:
+                result = {"error": str(e)}
+
+            logs.append(f"Observation: {result}")
+
+            messages.append({
+                "role": "tool",
+                "content": str(result)
+            })
+
+    return "Maximum tool steps reached.", logs
+
+
+# =====================================================
+# 5. CUSTOMER QUERY API
+# =====================================================
+
+class CustomerQuery(BaseModel):
+    question: str
+
+
+@app.get("/")
+def home():
+
+    return {
+        "message": "Customer Support Assistant is running"
+    }
+
+
+@app.post("/customer-query")
+def customer_query(data: CustomerQuery):
+
+    answer, logs = run_agent(data.question)
+
+    return {
+        "question": data.question,
+        "answer": answer,
+        "tool_logs": logs
+    }
+
+
+# =====================================================
+# 6. GRADIO INTERFACE
+# =====================================================
+
+def upload_faq(file):
+
+    if file is None:
+        return "Please upload an FAQ PDF."
+
+    try:
+
+        with open(file, "rb") as f:
+            contents = f.read()
+
+        response = requests.post(
+            f"{API_URL}/upload-faq",
+            files={
+                "file": (
+                    "customer_faq.pdf",
+                    contents,
+                    "application/pdf"
+                )
+            },
+            timeout=120
+        )
+
+        response.raise_for_status()
+
+        return str(response.json())
+
+    except Exception as e:
+
+        return f"Error: {e}"
+
+
+def ask_customer(question):
+
+    if not question.strip():
+        return "Please enter a question.", ""
+
+    try:
+
+        response = requests.post(
+            "http://127.0.0.1:8000/customer-query",
+            json={"question": question},
+            timeout=120
+        )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        return (
+            result["answer"],
+            "\n\n".join(result["tool_logs"])
+        )
+
+    except Exception as e:
+
+        return f"Error: {e}", "Check FastAPI and Ollama."
+
+
+# =====================================================
+# 7. GRADIO APPLICATION
+# =====================================================
+
+with gr.Blocks(title="Customer Support Assistant") as demo:
+
+    gr.Markdown("# Customer Support Assistant")
+
+    gr.Markdown(
+        "AI FAQ Assistant using Ollama, ChromaDB and FastAPI"
+    )
+
+    with gr.Tab("Upload FAQ"):
+
+        file = gr.File(
+            label="Upload FAQ PDF",
+            file_types=[".pdf"],
+            type="filepath"
+        )
+
+        upload_button = gr.Button("Upload and Index")
+
+        upload_result = gr.Textbox(
+            label="Upload Status"
+        )
+
+        upload_button.click(
+            upload_faq,
+            inputs=file,
+            outputs=upload_result
+        )
+
+    with gr.Tab("Ask Customer Support"):
+
+        question = gr.Textbox(
+            label="Enter your question",
+            placeholder="What is the return policy?"
+        )
+
+        ask_button = gr.Button("Ask Assistant")
+
+        answer = gr.Textbox(
+            label="Customer Support Answer",
+            lines=10
+        )
+
+        tool_logs = gr.Textbox(
+            label="Tool Calls and Observations",
+            lines=15
+        )
+
+        ask_button.click(
+            ask_customer,
+            inputs=question,
+            outputs=[answer, tool_logs]
+        )
+
+    gr.Markdown("""
+### Try these questions
+
+- What is the return policy?
+- How can I track my order?
+- What payment methods are accepted?
+- How long does delivery take?
+- How can I cancel my order?
+- When will I receive my refund?
+""")
+
+
+app = mount_gradio_app(app, demo, path="/gradio")
+
+
+if __name__ == "__main__":
+
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=8000
+    )
