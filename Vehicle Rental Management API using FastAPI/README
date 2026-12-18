@@ -1,1 +1,45 @@
 
+# Vehicle Rental Management API
+
+A Vehicle Rental Management application built using Python and FastMCP.
+
+## Features
+
+- Add vehicle details
+- View all vehicles
+- Search vehicles by type
+- Rent a vehicle
+- Return a vehicle
+- Calculate rental cost
+- Update vehicle details
+- Delete vehicles
+- View rental history
+
+## Technologies Used
+
+- Python
+- MCP (Model Context Protocol)
+- FastMCP
+- Pydantic
+- Claude Desktop
+
+## Installation
+
+Install dependencies:
+
+pip install -r requirements.txt
+
+## Run the MCP Server
+
+python vehicle_mcp.py
+
+## Available MCP Tools
+
+1. add_vehicle
+2. view_vehicles
+3. search_vehicle
+4. rent_vehicle
+5. return_vehicle
+6. update_vehicle
+7. delete_vehicle
+8. view_rentals
