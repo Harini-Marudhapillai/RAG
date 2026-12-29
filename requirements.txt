@@ -1,5 +1,14 @@
+<<<<<<< HEAD
 langgraph
 langchain-core
 langchain-ollama
 langchain-chroma
 chromadb
+=======
+gradio
+pdfplumber
+langchain
+langchain-community
+langchain-ollama
+faiss-cpu
+>>>>>>> 6d65a12c75811557ffff51352610a57b79d8904a

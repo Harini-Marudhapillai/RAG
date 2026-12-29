@@ -1,0 +1,7 @@
+ollama
+requests
+chromadb
+pypdf
+gradio
+fastapi
+uvicorn

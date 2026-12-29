@@ -1,0 +1,4 @@
+question,expected_answer,retrieved_documents,actual_answer
+What is the attendance requirement?,80%,"['Students must maintain 80% attendance.', 'The library opens at 9 AM.']",Students must maintain 80% attendance.
+What is the exam fee?,2000,"['The examination fee is Rs. 2000.', 'The admission fee is Rs. 5000.']",The exam fee is Rs. 2500.
+How many casual leave days?,12 days,"['Employees receive 12 casual leave days.', 'Students receive 10 holidays.']",Employees receive 12 casual leave days.
